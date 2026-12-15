@@ -1,0 +1,18 @@
+name: Env Branch Probe
+# Negative test. Run this from a branch other than main. It must FAIL before any step runs,
+# because the sandbox-prod environment only allows main.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Probe sandbox-prod from ${{ github.ref_name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: sandbox-prod
+    steps:
+      - run: |
+          echo "REACHED - the environment branch restriction did NOT block this branch."

@@ -1,0 +1,146 @@
+name: Prod Deploy
+# Step 2 of 2. Starts ONLY when someone comments on an issue. There is no workflow_dispatch trigger,
+# so nobody can start a deploy without an approving comment. issue_comment workflows always run the
+# file from the default branch (main).
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate comment
+    # Cheap filter first: real issues (not PRs), opened by the bot, carrying the approval label.
+    if: >-
+      github.event.issue.pull_request == null &&
+      github.event.issue.user.login == 'github-actions[bot]' &&
+      contains(github.event.issue.labels.*.name, 'prod-approval')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    outputs:
+      result: ${{ steps.check.outputs.result }}
+      sha: ${{ steps.check.outputs.sha }}
+      approver: ${{ steps.check.outputs.approver }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the comment
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_STATE: ${{ github.event.issue.state }}
+          ISSUE_LABELS: ${{ join(github.event.issue.labels.*.name, ',') }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          EXPIRY_SECONDS: ${{ vars.APPROVAL_EXPIRY_SECONDS || '86400' }}
+          SANDBOX_ALLOW_SELF: ${{ vars.SANDBOX_ALLOW_SELF }}
+          APPROVERS_FILE: .github/prod-approvers
+        run: bash scripts/validate-approval.sh
+      - name: Say why a comment was rejected
+        if: steps.check.outputs.result == 'reject'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+          REASON: ${{ steps.check.outputs.reason }}
+        run: |
+          gh issue comment "$ISSUE" --repo "$REPO" --body "Not accepted - ${REASON}"
+      - name: Close the issue on deny
+        if: steps.check.outputs.result == 'deny'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+          APPROVER: ${{ steps.check.outputs.approver }}
+        run: gh issue close "$ISSUE" --repo "$REPO" --comment "Denied by @${APPROVER}. Nothing was deployed."
+      # Marks the request as used before the deploy starts, so a second "approved" is rejected.
+      - name: Claim the approval
+        if: steps.check.outputs.result == 'approve'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+          APPROVER: ${{ steps.check.outputs.approver }}
+        run: gh issue edit "$ISSUE" --repo "$REPO" --add-label deploying && gh issue comment "$ISSUE" --repo "$REPO" --body "Approved by @${APPROVER}. Deploy starting."
+
+  deploy:
+    name: Deploy (mock)
+    needs: validate
+    if: needs.validate.outputs.result == 'approve'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # One deploy at a time. Set at job level so unrelated comments never take or cancel a slot.
+    concurrency:
+      group: prod-deploy
+      cancel-in-progress: false
+    environment: sandbox-prod   # limited to main, no reviewers (mimics Team plan)
+    permissions:
+      contents: read
+      id-token: write   # only to read the OIDC claims; no cloud role is assumed
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+          fetch-depth: 0
+      - name: Confirm the checkout is the approved SHA and is on main
+        env:
+          SHA: ${{ needs.validate.outputs.sha }}
+        run: |
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "::error::Checked out the wrong commit."; exit 1; }
+          git merge-base --is-ancestor "$SHA" origin/main || { echo "::error::Not on main."; exit 1; }
+      - name: Show what the platform gave this run (evidence for the open questions)
+        env:
+          REF: ${{ github.ref }}
+          EVENT: ${{ github.event_name }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          SHA: ${{ needs.validate.outputs.sha }}
+        run: |
+          {
+            echo "### Run context"
+            echo "- event: \`$EVENT\`"
+            echo "- github.ref: \`$REF\`"
+            echo "- workflow_ref: \`$WORKFLOW_REF\`"
+            echo "- deploying: \`$SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Show selected OIDC claims (token itself is never printed)
+        run: |
+          token="$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sandbox" | jq -r .value)"
+          echo "::add-mask::$token"
+          payload="$(cut -d. -f2 <<<"$token" | tr '_-' '/+')"
+          # base64url needs padding
+          while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="${payload}="; done
+          claims="$(base64 -d <<<"$payload" | jq '{sub, environment, ref, event_name, job_workflow_ref}')"
+          echo "$claims"
+          { echo "### OIDC claims"; echo '```json'; echo "$claims"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Mock deploy
+        run: echo "pretend cdk deploy of the approved commit"
+
+  report:
+    name: Report result
+    needs: [validate, deploy]
+    if: always() && needs.validate.outputs.result == 'approve'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Update and close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "$DEPLOY_RESULT" = "success" ]; then final=deployed; else final=failed; fi
+          gh issue edit "$ISSUE" --repo "$REPO" --remove-label deploying --add-label "$final"
+          gh issue close "$ISSUE" --repo "$REPO" --comment "Deploy ${DEPLOY_RESULT}. Details: ${RUN_URL}"

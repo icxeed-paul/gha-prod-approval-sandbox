@@ -1,0 +1,86 @@
+name: Prod Request
+# Step 1 of 2. Manual only. Checks the commit, makes a MOCK diff, opens an approval issue, then ENDS.
+# No runner waits for the approver. Approval is handled by prod-deploy.yaml when someone comments.
+run-name: Prod request ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Full 40-character commit SHA on main to deploy"
+        required: true
+        type: string
+      label:
+        description: "Optional human label such as a tag name (shown in the issue only)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Require main and a full SHA that is on main
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          REF: ${{ github.ref }}
+        run: |
+          [ "$REF" = "refs/heads/main" ] || { echo "::error::Run this workflow from main (got $REF)."; exit 1; }
+          [[ "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Enter a full 40-character lowercase SHA."; exit 1; }
+          git cat-file -e "${INPUT_SHA}^{commit}" || { echo "::error::Unknown commit."; exit 1; }
+          git merge-base --is-ancestor "$INPUT_SHA" origin/main || { echo "::error::Commit is not on main."; exit 1; }
+
+  mock-diff:
+    name: Mock diff
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Publish a mock diff to the run summary
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+        run: |
+          {
+            echo "### Mock diff for \`$INPUT_SHA\`"
+            echo '```'
+            echo "[~] resource ExampleStack/Table  (mock change set)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  open-issue:
+    name: Open approval issue
+    needs: mock-diff
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Create the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_LABEL: ${{ inputs.label }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ID: ${{ github.run_id }}
+          REQUESTER: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh label create prod-approval --repo "$REPO" --color 0E8A16 --force
+          for l in deploying deployed failed expired; do gh label create "$l" --repo "$REPO" --force; done
+          # The body is for humans only. The deploy workflow trusts the run record, not this text.
+          gh issue create --repo "$REPO" --label prod-approval \
+            --title "Prod approval: run ${RUN_ID}" \
+            --body "Deploy request for \`${INPUT_SHA}\` (label: \`${INPUT_LABEL:-none}\`) by @${REQUESTER}.
+
+          Read the diff in the run summary: ${RUN_URL}
+
+          Approvers: comment \`approved\` to deploy, or \`deny\` to cancel."
