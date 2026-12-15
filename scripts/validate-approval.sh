@@ -11,12 +11,13 @@
 # Nothing is trusted from the issue body (editable). The SHA and requester come from the request run.
 set -euo pipefail
 
-: "${REPO:?}" "${ISSUE_TITLE:?}" "${ISSUE_STATE:?}" "${COMMENTER:?}" "${APPROVERS_FILE:?}"
+: "${REPO:?}" "${ISSUE_NUMBER:?}" "${ISSUE_TITLE:?}" "${ISSUE_STATE:?}" "${COMMENTER:?}" "${APPROVERS_FILE:?}"
 COMMENT_BODY="${COMMENT_BODY:-}"
 ISSUE_LABELS="${ISSUE_LABELS:-}"
 EXPIRY_SECONDS="${EXPIRY_SECONDS:-86400}"
 NOW="${NOW:-$(date +%s)}"
 GH_BIN="${GH_BIN:-gh}"
+CURRENT_RUN_ID="${CURRENT_RUN_ID:-0}"
 OUT="${GITHUB_OUTPUT:-/dev/stdout}"
 
 emit() { printf '%s=%s\n' "$1" "$2" >>"$OUT"; }
@@ -56,9 +57,42 @@ sha="${BASH_REMATCH[1]}"
 requester="$(field .actor.login)"
 [ -n "$requester" ] || reject "Run ${run_id} has no requester."
 
+# 3b. Labels, reopen history and window checks use LIVE data. The event payload is only a snapshot,
+# and a Write user can retitle, relabel, reopen or edit the issue. Only run records are trusted.
+issue_json="$("$GH_BIN" api "repos/${REPO}/issues/${ISSUE_NUMBER}" 2>/dev/null)" \
+  || reject "The approval issue could not be read."
+[ "$(jq -r '.user.login // ""' <<<"$issue_json")" = "github-actions[bot]" ] || reject "The issue was not opened by the request workflow."
+live_labels="$(jq -r '[.labels[].name]|join(",")' <<<"$issue_json")"
+case ",${live_labels}," in
+  *,deploying,* | *,deployed,* | *,failed,* | *,expired,*) reject "This request was already used. Start a new request." ;;
+esac
+# The issue must have been created while the request run was executing. This stops a Write user
+# retitling an issue so that it points at a different request run.
+to_epoch() { date -d "$1" +%s 2>/dev/null; }
+issue_created="$(to_epoch "$(jq -r '.created_at // ""' <<<"$issue_json")")" || reject "The issue has no creation time."
+run_created="$(to_epoch "$(field .created_at)")" || reject "Run ${run_id} has no start time."
+run_finished="$(to_epoch "$(field .updated_at)")" || reject "Run ${run_id} has no finish time."
+if [ "$issue_created" -lt $((run_created - 5)) ] || [ "$issue_created" -gt $((run_finished + 5)) ]; then
+  reject "The issue does not belong to request run ${run_id}."
+fi
+# A reopened issue is never trusted, even if its labels were removed.
+reopened="$("$GH_BIN" api "repos/${REPO}/issues/${ISSUE_NUMBER}/events" --paginate 2>/dev/null | jq -rs '[.[][] | select(.event == "reopened")] | length')" \
+  || reject "The issue history could not be read."
+[ "$reopened" = "0" ] || reject "The issue was reopened. Start a new request."
+# One approval, one deploy: refuse if any other Prod Deploy run already started a deploy for this request.
+prior_runs="$("$GH_BIN" api "repos/${REPO}/actions/workflows/prod-deploy.yaml/runs?per_page=100" --paginate 2>/dev/null \
+  | jq -rs --arg t "Prod approval: run ${run_id}" --arg cur "$CURRENT_RUN_ID" \
+      '[.[].workflow_runs[] | select(.display_title == $t and (.id | tostring) != $cur) | .id] | .[]')" \
+  || reject "Earlier deploy runs could not be listed."
+for prior in $prior_runs; do
+  used="$("$GH_BIN" api "repos/${REPO}/actions/runs/${prior}/jobs" 2>/dev/null \
+    | jq -r '[.jobs[] | select(.name | startswith("Deploy")) | select(.status != "completed" or .conclusion != "skipped")] | length')" \
+    || reject "Earlier deploy run ${prior} could not be inspected."
+  [ "$used" = "0" ] || reject "A deploy was already started for this request (run ${prior})."
+done
+
 # 4. Expiry, counted from when the request run finished.
-finished="$(date -d "$(field .updated_at)" +%s 2>/dev/null)" || reject "Run ${run_id} has no finish time."
-age=$((NOW - finished))
+age=$((NOW - run_finished))
 [ "$age" -le "$EXPIRY_SECONDS" ] || reject "This request expired (${age}s old, limit ${EXPIRY_SECONDS}s). Start a new request."
 
 # 5. Who is commenting.

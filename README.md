@@ -45,3 +45,6 @@ Run `bash tests/test-validate-approval.sh` first (offline). Then on GitHub:
 | 8 | Second account with Write: comment `approved` while not in `.github/prod-approvers` | Rejected with a reason |
 | 9 | Second account edits the owner's/bot's comment or issue body, then an approver approves | Deploy still uses the SHA from the run record |
 | 10 | Set APPROVAL_EXPIRY_SECONDS=60, wait, approve | Rejected as expired |
+| 11 | Reopen a used approval issue, remove its `deployed` label, then an approver comments `approved` | Rejected: issue was reopened, or already used |
+| 12 | Retitle an issue to point at a different request run, then an approver approves | Rejected: the issue does not belong to that run |
+| 13 | Two approvers comment `approved` within seconds | One deploy only |

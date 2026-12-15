@@ -5,12 +5,20 @@ cd "$(dirname "$0")/.."
 
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin"
-cat >"$work/bin/gh" <<'EOF'
+cat >"$work/bin/gh" <<'FAKE'
 #!/usr/bin/env bash
-# fake gh: `gh api repos/<r>/actions/runs/<id>` prints $FAKE_RUN_JSON, or fails when unset
-[ -n "${FAKE_RUN_JSON:-}" ] || exit 1
-printf '%s' "$FAKE_RUN_JSON"
-EOF
+# fake gh: routes `gh api <path>` to canned JSON from env vars; an empty var means the call fails
+case "$*" in
+  *"/actions/workflows/"*) out="${FAKE_DEPLOY_RUNS_JSON-}" ;;
+  *"/actions/runs/"*"/jobs"*) out="${FAKE_JOBS_JSON-}" ;;
+  *"/actions/runs/"*) out="${FAKE_RUN_JSON-}" ;;
+  *"/issues/"*"/events"*) out="${FAKE_EVENTS_JSON-}" ;;
+  *"/issues/"*) out="${FAKE_ISSUE_JSON-}" ;;
+  *) exit 1 ;;
+esac
+[ -n "$out" ] || exit 1
+printf '%s' "$out"
+FAKE
 chmod +x "$work/bin/gh"
 printf '# approvers\nalice\nBob  # second\n' >"$work/approvers"
 
@@ -19,10 +27,18 @@ NOW=1800000000
 FIN="$(date -u -d "@$((NOW - 600))" +%Y-%m-%dT%H:%M:%SZ)"   # finished 10 minutes ago
 OLD="$(date -u -d "@$((NOW - 100000))" +%Y-%m-%dT%H:%M:%SZ)"
 
+START="$(date -u -d "@$((NOW - 900))" +%Y-%m-%dT%H:%M:%SZ)"      # request run started 15 minutes ago
+ISSUE_AT="$(date -u -d "@$((NOW - 700))" +%Y-%m-%dT%H:%M:%SZ)"    # issue created while it ran
 run_json() { # path branch event status conclusion title actor finished
-  jq -nc --arg p "$1" --arg b "$2" --arg e "$3" --arg s "$4" --arg c "$5" --arg t "$6" --arg a "$7" --arg u "$8" \
-    '{path:$p,head_branch:$b,event:$e,status:$s,conclusion:$c,display_title:$t,actor:{login:$a},updated_at:$u}'
+  jq -nc --arg p "$1" --arg b "$2" --arg e "$3" --arg s "$4" --arg c "$5" --arg t "$6" --arg a "$7" --arg u "$8" --arg st "$START" \
+    '{path:$p,head_branch:$b,event:$e,status:$s,conclusion:$c,display_title:$t,actor:{login:$a},created_at:$st,updated_at:$u}'
 }
+issue_json() { # author labels(csv) created
+  jq -nc --arg a "$1" --arg l "$2" --arg c "$3" \
+    '{user:{login:$a},created_at:$c,labels:(if $l=="" then [] else ($l|split(",")|map({name:.})) end)}'
+}
+deploy_run() { jq -nc --arg t "$1" --arg id "$2" '{workflow_runs:[{id:($id|tonumber),display_title:$t}]}'; }
+jobs_json() { jq -nc --arg s "$1" --arg c "$2" '{jobs:[{name:"Validate comment",status:"completed",conclusion:"success"},{name:"Deploy (mock)",status:$s,conclusion:(if $c=="" then null else $c end)}]}'; }
 GOOD="$(run_json .github/workflows/prod-request.yaml main workflow_dispatch completed success "Prod request $SHA" carol "$FIN")"
 
 fail=0
@@ -37,8 +53,11 @@ check() { # name expected-result expected-reason-substring ; env for the case al
 }
 
 base() {
-  export REPO=o/r ISSUE_TITLE="Prod approval: run 42" ISSUE_STATE=open ISSUE_LABELS="prod-approval" \
-    COMMENTER=alice COMMENT_BODY=approved APPROVERS_FILE="$work/approvers" EXPIRY_SECONDS=86400 FAKE_RUN_JSON="$GOOD"
+  export REPO=o/r ISSUE_NUMBER=7 CURRENT_RUN_ID=999 ISSUE_TITLE="Prod approval: run 42" ISSUE_STATE=open ISSUE_LABELS="prod-approval" \
+    COMMENTER=alice COMMENT_BODY=approved APPROVERS_FILE="$work/approvers" EXPIRY_SECONDS=86400 FAKE_RUN_JSON="$GOOD" \
+    FAKE_ISSUE_JSON="$(issue_json 'github-actions[bot]' prod-approval "$ISSUE_AT")" \
+    FAKE_EVENTS_JSON='[{"event":"labeled"},{"event":"commented"}]' \
+    FAKE_DEPLOY_RUNS_JSON="$(deploy_run 'Prod approval: run 42' 999)" FAKE_JOBS_JSON="$(jobs_json completed skipped)"
   unset SANDBOX_ALLOW_SELF
 }
 
@@ -64,7 +83,28 @@ base; FAKE_RUN_JSON="$(run_json .github/workflows/prod-request.yaml main push co
 base; FAKE_RUN_JSON="$(run_json .github/workflows/prod-request.yaml main workflow_dispatch in_progress "" "Prod request $SHA" carol "$FIN")"; check "running request rejected" reject "still running"
 base; FAKE_RUN_JSON="$(run_json .github/workflows/prod-request.yaml main workflow_dispatch completed failure "Prod request $SHA" carol "$FIN")"; check "failed request rejected" reject "did not succeed"
 base; FAKE_RUN_JSON="$(run_json .github/workflows/prod-request.yaml main workflow_dispatch completed success "Prod request v1.2.3" carol "$FIN")"; check "tag instead of SHA rejected" reject "full commit SHA"
-base; FAKE_RUN_JSON="$(run_json .github/workflows/prod-request.yaml main workflow_dispatch completed success "Prod request $SHA" carol "$OLD")"; check "expired request rejected" reject "expired"
+base; SAVED_START="$START"; START="$(date -u -d "@$((NOW - 100200))" +%Y-%m-%dT%H:%M:%SZ)"
+FAKE_RUN_JSON="$(run_json .github/workflows/prod-request.yaml main workflow_dispatch completed success "Prod request $SHA" carol "$OLD")"
+FAKE_ISSUE_JSON="$(issue_json 'github-actions[bot]' prod-approval "$(date -u -d "@$((NOW - 100100))" +%Y-%m-%dT%H:%M:%SZ)")"
+START="$SAVED_START"; check "expired request rejected" reject "expired"
+
+# Replay and tampering protections (live data, not the event snapshot).
+BOT='github-actions[bot]'
+older="$(date -u -d "@$((NOW - 5000))" +%Y-%m-%dT%H:%M:%SZ)"
+newer="$(date -u -d "@$((NOW - 100))" +%Y-%m-%dT%H:%M:%SZ)"
+base; FAKE_ISSUE_JSON="$(issue_json "$BOT" 'prod-approval,deployed' "$ISSUE_AT")"; check "live label shows request already used" reject "already used"
+base; FAKE_ISSUE_JSON="$(issue_json mallory prod-approval "$ISSUE_AT")"; check "issue not opened by the bot rejected" reject "not opened by the request workflow"
+base; FAKE_ISSUE_JSON=""; check "unreadable issue rejected" reject "could not be read"
+base; FAKE_EVENTS_JSON='[{"event":"labeled"},{"event":"reopened"}]'; check "reopened issue rejected" reject "reopened"
+base; FAKE_EVENTS_JSON=""; check "unreadable issue history rejected" reject "history could not be read"
+base; FAKE_ISSUE_JSON="$(issue_json "$BOT" prod-approval "$older")"; check "issue older than the request run (retitled) rejected" reject "does not belong"
+base; FAKE_ISSUE_JSON="$(issue_json "$BOT" prod-approval "$newer")"; check "issue newer than the request run rejected" reject "does not belong"
+base; FAKE_DEPLOY_RUNS_JSON="$(deploy_run 'Prod approval: run 42' 500)"; FAKE_JOBS_JSON="$(jobs_json completed success)"; check "earlier successful deploy blocks replay" reject "already started"
+base; FAKE_DEPLOY_RUNS_JSON="$(deploy_run 'Prod approval: run 42' 500)"; FAKE_JOBS_JSON="$(jobs_json completed failure)"; check "earlier failed deploy blocks replay" reject "already started"
+base; FAKE_DEPLOY_RUNS_JSON="$(deploy_run 'Prod approval: run 42' 500)"; FAKE_JOBS_JSON="$(jobs_json in_progress '')"; check "deploy in progress blocks replay" reject "already started"
+base; FAKE_DEPLOY_RUNS_JSON="$(deploy_run 'Prod approval: run 42' 500)"; FAKE_JOBS_JSON="$(jobs_json completed skipped)"; check "earlier rejected comment (deploy skipped) does not block" approve
+base; FAKE_DEPLOY_RUNS_JSON="$(deploy_run 'Prod approval: run 43' 500)"; FAKE_JOBS_JSON="$(jobs_json completed success)"; check "deploy of a different request does not block" approve
+base; FAKE_DEPLOY_RUNS_JSON=""; check "unlistable deploy runs rejected" reject "could not be listed"
 
 # The SHA and requester must come out of the run record.
 base; : >"$work/out"; GITHUB_OUTPUT="$work/out" GH_BIN="$work/bin/gh" NOW="$NOW" bash scripts/validate-approval.sh

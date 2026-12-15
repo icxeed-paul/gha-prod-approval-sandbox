@@ -19,6 +19,10 @@ jobs:
       contains(github.event.issue.labels.*.name, 'prod-approval')
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Approvals are checked one at a time, so two quick comments cannot both pass the "already used" check.
+    concurrency:
+      group: prod-validate
+      cancel-in-progress: false
     permissions:
       contents: read
       issues: write
@@ -34,6 +38,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
           ISSUE_STATE: ${{ github.event.issue.state }}
           ISSUE_LABELS: ${{ join(github.event.issue.labels.*.name, ',') }}
